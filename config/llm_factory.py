@@ -22,11 +22,12 @@ def get_llm(model_name: Optional[str] = None, temperature: float = 0.0, max_toke
     if not model_name:
         raise RuntimeError("LLM_MODEL is missing from .env")
 
-    kwargs = {"temperature": temperature}
+    timeout = float(os.getenv("LLM_TIMEOUT", "120.0"))
+    kwargs = {"temperature": temperature, "timeout": timeout}
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
 
-    print(f"[DEBUG LLM_FACTORY] Provider: '{provider}' | Model: '{model_name}'")
+    print(f"[DEBUG LLM_FACTORY] Provider: '{provider}' | Model: '{model_name}' | Timeout: {timeout}s")
 
     if provider == "openai":
         from langchain_openai import ChatOpenAI
@@ -35,10 +36,18 @@ def get_llm(model_name: Optional[str] = None, temperature: float = 0.0, max_toke
         return ChatOpenAI(model=model_name, api_key=api_key, **kwargs)
 
     elif provider == "gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
+        try:
+            from langchain_google_genai import ChatGoogleGenerativeAI  # type: ignore
+        except ImportError:
+            raise RuntimeError(
+                "langchain-google-genai package is not installed. "
+                "Install it using: pip install langchain-google-genai"
+            )
         if not api_key:
             raise RuntimeError("LLM_API_KEY is missing from .env")
-        return ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, **kwargs)
+        # Google GenAI uses request_timeout
+        kwargs.pop("timeout", None)
+        return ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, request_timeout=timeout, **kwargs)
 
     else:
         # Default: Groq
@@ -46,6 +55,8 @@ def get_llm(model_name: Optional[str] = None, temperature: float = 0.0, max_toke
         if not api_key:
             raise RuntimeError("LLM_API_KEY is missing from .env")
         return ChatGroq(model_name=model_name, groq_api_key=api_key, **kwargs)
+
+
 
 
 

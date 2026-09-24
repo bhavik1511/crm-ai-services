@@ -4,8 +4,14 @@ MERGED: Bhavik's JWT chat router + suggestion engine + your deterministic fast-p
 Version: 3.0.0 (merged)
 """
 import sys
-sys.stdout.reconfigure(encoding='utf-8')
-sys.stderr.reconfigure(encoding='utf-8')
+try:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 
 import json
 import os
@@ -22,9 +28,20 @@ from urllib.error import URLError, HTTPError
 from fastapi import FastAPI, HTTPException, Request, Security, Depends
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from typing import List, Dict, Optional, Union, Any
+
+from utils.image_validator import (
+    AIServiceException,
+    ImagePayloadTooLargeException,
+    RequestEntityTooLargeException,
+    AITimeoutException,
+    AIProviderException,
+    UnicodeProcessingException,
+    ThreadTooLargeException
+)
+
 
 from db.database import get_db_engine
 from sqlalchemy import text
@@ -45,6 +62,15 @@ from agent.intent_classifier import (
 # from semantic_layer import (...)
 
 app = FastAPI(title="CRM AI Assistant", version="3.0.0")
+
+# ── Structured AI Exception Handlers ──────────────────────────────────────────
+@app.exception_handler(AIServiceException)
+async def ai_service_exception_handler(request: Request, exc: AIServiceException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_dict()
+    )
+
 
 # ── JWT-authenticated session-based chat router (Bhavik's system) ──────────
 # Defer chat_routes import until app is created (it uses lazy imports for agent/semantic)
@@ -2805,9 +2831,29 @@ async def extract_email_task(request: EmailTaskRequest):
             "source_email_id": resolved_ref_id
         }
         
+    except AIServiceException as ase:
+        raise ase
+    except TimeoutError:
+        raise AITimeoutException("The AI service timed out while processing your request. Please try again with a shorter thread or fewer attachments.")
+    except UnicodeError as ue:
+        raise UnicodeProcessingException(f"Failed to process character encoding: {ue}")
     except Exception as e:
+        err_str = str(e).lower()
+        if "timeout" in err_str or "timed out" in err_str:
+            raise AITimeoutException("The AI service timed out while processing your request. Please try again.")
+        if "charmap" in err_str or "unicode" in err_str or "codec" in err_str:
+            raise UnicodeProcessingException("The input contains invalid or unsupported character encodings.")
         print(f"Error extracting email task: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "success": False,
+                "error": "AI_PROVIDER_ERROR",
+                "message": f"AI service failed: {e}",
+                "detail": f"AI service failed: {e}"
+            }
+        )
+
 
 
 @app.post("/api/extract-email-lead", dependencies=[Depends(verify_internal_api_key)])
@@ -2845,11 +2891,31 @@ async def extract_email_lead(request: EmailLeadRequest):
             "subject": request.subject,
             "sender": request.outer_from
         }
+    except AIServiceException as ase:
+        raise ase
+    except TimeoutError:
+        raise AITimeoutException("The AI service timed out while processing your lead request. Please try again.")
+    except UnicodeError as ue:
+        raise UnicodeProcessingException(f"Failed to process character encoding: {ue}")
     except Exception as e:
+        err_str = str(e).lower()
+        if "timeout" in err_str or "timed out" in err_str:
+            raise AITimeoutException("The AI service timed out while processing your request. Please try again.")
+        if "charmap" in err_str or "unicode" in err_str or "codec" in err_str:
+            raise UnicodeProcessingException("The input contains invalid or unsupported character encodings.")
         print(f"Error extracting email lead: {e}")
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "success": False,
+                "error": "AI_PROVIDER_ERROR",
+                "message": f"AI service failed: {e}",
+                "detail": f"AI service failed: {e}"
+            }
+        )
+
 
 
 @app.get("/api/email-tasks/badge-status")

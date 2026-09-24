@@ -1,6 +1,7 @@
 import re
 import json
 import os
+import sys
 import time
 import datetime
 from typing import Any, Dict, List, Optional
@@ -9,6 +10,26 @@ try:
 except ImportError:
     fitz = None
 import base64
+
+# Configure stdout/stderr safely for UTF-8 on Windows to avoid charmap codec errors
+try:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
+from utils.image_validator import (
+    validate_image_payload_size,
+    validate_email_thread_limits,
+    optimize_image_for_vision,
+    safe_log_debug,
+    AIServiceException,
+    ImagePayloadTooLargeException,
+    AITimeoutException,
+    AIProviderException
+)
 
 
 def strip_html_to_text(html: str) -> str:
@@ -67,6 +88,34 @@ def classify_sender(email: str) -> str:
     if not email:
         return 'external'
     return 'internal' if '@bh.gt.com' in email.lower() else 'external'
+
+# Master Request Type synonym normalization mapping
+# Maps aliases and semantic intent names to valid CRM master request types
+REQ_SYNONYMS = {
+    "service lead": "Marketing & Business Development",
+    "service_lead": "Marketing & Business Development",
+    "business development": "Marketing & Business Development",
+    "bd": "Marketing & Business Development",
+    "proposal": "Marketing & Business Development",
+    "proposal request": "Marketing & Business Development",
+    "estimation": "Marketing & Business Development",
+    "marketing": "Marketing & Business Development",
+    "it": "IT Support",
+    "general it": "IT Support",
+    "internal support": "IT Support",
+    "support": "IT Support",
+    "it support": "IT Support",
+    "crm issue": "CRM Issues",
+    "crm problem": "CRM Issues",
+    "crm issues": "CRM Issues",
+    "hr request": "HR",
+    "leave request": "HR",
+    "hr": "HR",
+    "invoice": "Finance",
+    "finance": "Finance",
+    "client support": "Client Support",
+}
+
 
 def parse_forwarded_email(subject: str, body: str, outer_from: str, outer_to: str) -> dict:
     is_forwarded = bool(re.match(r'^(fw|fwd)\s*:', subject.strip(), flags=re.IGNORECASE))
@@ -151,14 +200,15 @@ def extract_text_from_pdf_base64(base64_data: str) -> str:
         for page in doc:
             text += page.get_text()
             
-        with open("pdf_debug.log", "a") as f:
-            f.write(f"SUCCESS: Extracted {len(text)} chars from PDF.\n")
+        safe_log_debug("pdf_debug.log", f"SUCCESS: Extracted {len(text)} chars from PDF.\n")
             
         return text[:4000] # truncate to avoid blowing up context window
     except Exception as e:
-        with open("pdf_debug.log", "a") as f:
-            f.write(f"PDF extraction error: {e}\n")
-        print(f"PDF extraction error: {e}")
+        safe_log_debug("pdf_debug.log", f"PDF extraction error: {e}\n")
+        try:
+            print(f"PDF extraction error: {e}")
+        except Exception:
+            pass
         return ""
 
 def extract_text_from_docx_base64(base64_data: str) -> str:
@@ -173,16 +223,17 @@ def extract_text_from_docx_base64(base64_data: str) -> str:
         
         text = "\n".join([paragraph.text for paragraph in document.paragraphs])
         
-        with open("pdf_debug.log", "a", encoding="utf-8") as f:
-            f.write(f"SUCCESS: Extracted {len(text)} chars from DOCX.\n")
-            f.write(f"--- DOCX CONTENT PREVIEW ---\n{text[:1000]}\n---------------------------\n")
+        safe_log_debug("pdf_debug.log", f"SUCCESS: Extracted {len(text)} chars from DOCX.\n--- DOCX CONTENT PREVIEW ---\n{text[:1000]}\n---------------------------\n")
             
         return text[:4000] # truncate to avoid blowing up context window
     except Exception as e:
-        with open("pdf_debug.log", "a", encoding="utf-8") as f:
-            f.write(f"DOCX extraction error: {e}\n")
-        print(f"DOCX extraction error: {e}")
+        safe_log_debug("pdf_debug.log", f"DOCX extraction error: {e}\n")
+        try:
+            print(f"DOCX extraction error: {e}")
+        except Exception:
+            pass
         return ""
+
 
 def clean_and_parse_json(text: str) -> dict:
     """
@@ -370,22 +421,6 @@ def validate_gq_hierarchy(
 
     req_clean = str(raw_req_name).strip().lower()
 
-    # Request Type synonym mapping for common aliases / intent outputs
-    REQ_SYNONYMS = {
-        "service lead": "Marketing & Business Development",
-        "service_lead": "Marketing & Business Development",
-        "business development": "Marketing & Business Development",
-        "bd": "Marketing & Business Development",
-        "proposal": "Marketing & Business Development",
-        "proposal request": "Marketing & Business Development",
-        "estimation": "Marketing & Business Development",
-        "marketing": "Marketing & Business Development",
-        "it": "IT Support",
-        "general it": "IT Support",
-        "crm issue": "CRM Issues",
-        "crm problem": "CRM Issues",
-    }
-
     if req_clean in REQ_SYNONYMS:
         req_clean = REQ_SYNONYMS[req_clean].lower()
 
@@ -481,7 +516,12 @@ def validate_gq_hierarchy(
                         break
 
         elif "crm" in sub_name_l:
-            if any(k in combined_q_context for k in ["login", "password", "access", "reset", "denied", "help"]):
+            if any(k in combined_q_context for k in ["rights", "permission", "admin", "privilege", "role", "work iq", "integration"]):
+                for q in valid_queries:
+                    if "user rights" in q["name"].lower() or "rights" in q["name"].lower():
+                        matched_query = q
+                        break
+            if not matched_query and any(k in combined_q_context for k in ["login", "password", "access", "reset", "denied", "help"]):
                 for q in valid_queries:
                     if "login" in q["name"].lower():
                         matched_query = q
@@ -714,21 +754,35 @@ RULE 3 — contact_name and contact_phone:
 RULE 4 — intent (choose EXACTLY one):
 - "Estimation" = cost estimate request, technical estimation, or if subject mentions "Estimation Pending" (CRITICAL: Prioritize this over "Service Lead" even if "Sales Lead" is in the subject).
 - "Service Lead" = new client pitched, new business opportunity (do not use if they are explicitly asking for an estimation or proposal).
-- "General Task" = internal update, team task, meeting follow-up, OR if email states an issue was ALREADY rectified, resolved, or sent by mistake ("rectified that", "fixed", "sent by mistake", "disregard").
+- "General Task" = internal update, team task, meeting follow-up, ordinary internal work that does not fit a specialized category, OR if email states an issue was ALREADY rectified, resolved, or sent by mistake ("rectified that", "fixed", "sent by mistake", "disregard").
+- "Internal Support" = internal IT access, admin rights, permissions, user configuration, troubleshooting, or technical support (e.g., "Grant admin rights to Sahil for enabling Work IQ integration").
 - "Proposal" = existing client wants a proposal.
 - "Engagement Letter" = request or signoff for an engagement letter.
 - "Invoice" = billing related.
 - "Leave Request" = employee leave application (annual, sick, emergency, maternity, etc.). MUST be used whenever subject or body mentions leave, vacation, day off, absence.
 - "HR Request" = other internal HR requests (salary inquiry, documents, onboarding, NOC letter, etc.).
 
+AMBIGUOUS INTENT GUIDANCE:
+- Evaluate the PRIMARY INTENT of the requested action.
+- Do NOT classify as "Service Lead" merely because the email mentions business, integration, or software terminology if the primary request is internal access, IT configuration, or ordinary internal work.
+- If the request is primarily internal IT access/configuration/troubleshooting → "Internal Support".
+- If the request is ordinary internal work without a specialized category → "General Task".
+- Never override clear evidence for other categories (Estimation, Proposal, Engagement Letter, Invoice, Leave Request, HR Request, or genuine Service Leads).
+
+
 RULE 5 — service_line_hint:
 - Extract from context or sender signature. "BPS" = "Business Process Services".
 - For Leave Request or HR Request, set null.
 
-RULE 6 — task_description:
+RULE 6 — task_description & THREAD/SPEAKER ACTION REASONING:
 - Synthesize a clear, 2-to-3 sentence executive summary of the email content and required action items.
-- Summarize the client's request, key project scope/requirements, and required follow-up actions in clean, professional prose.
+- Summarize the request, key project scope/requirements, and required follow-up actions in clean, professional prose.
 - DO NOT copy-paste the raw email text or form labels verbatim. Write a synthesized, executive-ready summary of what needs to be done!
+- EMAIL THREADS & MOST RECENT ACTIONABLE MESSAGE: In multi-message threads or replies, treat the MOST RECENT (topmost) actionable email message as the primary source for the task. Previous/quoted messages are CONTEXT ONLY (used to resolve pronouns, names, or background); they MUST NOT override the latest actionable instruction.
+- SPEAKER, RECIPIENT & ACTION IDENTIFICATION: Identify the latest sender, recipient, person being asked to act, actual requested action, and any referenced third person.
+- PRONOUN RESOLUTION: Resolve pronouns ("him", "her", "them", "you", "she", "he") using email headers (From, To, CC) and thread context where possible.
+- DELEGATED / THIRD-PERSON REQUESTS: If the latest message asks to direct or coordinate with a third person (e.g. "Kindly ask her/him to [action]"), the task is to coordinate that specific action with the referenced person. Do NOT assume third-person references make the email informational or an "unspecified issue".
+- SPECIFICITY & ACCURACY: Summarize the actual requested action from the latest message. Preserve important quantities, dates, names, and conditions. NEVER invent an "unspecified issue", and NEVER describe a request as a generic or unspecified CRM issue when a specific actionable instruction is present.
 - CRITICAL INSTRUCTION: If there is an "=== ATTACHMENT: ... ===" block, YOU MUST extract the key details from the attachment text and synthesize them into this summary.
 - For leave requests: "Process leave request from [sender name]. Review the requested dates and handle approval via the HR portal."
 - CRITICAL INSTRUCTION: If the email states an issue has ALREADY been rectified, resolved, or sent by mistake (e.g. "rectified that", "sent by mistake"), summarize it as an informational resolution update (e.g. "Sender confirms that the proposal issue has been rectified. Informational update only; no further action required."). DO NOT generate a task instructing the user to "investigate and fix".
@@ -808,8 +862,9 @@ CRITICAL PRODUCT VS PROBLEM DISAMBIGUATION:
 - The word "CRM" in "CRM software implementation", "CRM system for client", "custom CRM software", etc. refers to the PRODUCT/SERVICE the prospective client wants to purchase or implement. It is a SALES OPPORTUNITY → "Marketing & Business Development" → "Proposal Request" → "New Proposal". It is NOT an IT Support or CRM Issue!
 - Receiving an email about a lead/prospect is NOT an "Email related" IT Support issue! "Email related" is ONLY for technical email system delivery errors (e.g. bounce back, spam).
 
-B. TECHNICAL SUPPORT SIGNALS (→ ONLY USE "IT Support" OR "CRM Issues"):
-Classify as IT Support or CRM Issues ONLY IF the email describes an actual technical malfunction, system bug, or IT failure:
+B. TECHNICAL SUPPORT & ACCESS SIGNALS (→ ONLY USE "IT Support" OR "CRM Issues"):
+Classify as IT Support or CRM Issues IF the email describes internal IT access, admin rights, permissions, user configuration, technical troubleshooting, system bugs, or IT failure:
+- "Grant admin rights to user for Work IQ integration" → "IT Support" → "CRM" → "User Rights"
 - "Client cannot login to CRM" → "IT Support" → "CRM" → "Login Issue"
 - "CRM export to excel is broken" → "CRM Issues" → "Customer Master" → "Not able to export to excel"
 - "Email bounce back error 550" → "IT Support" → "Email related" → "Bounce back email issues"
@@ -821,8 +876,8 @@ C. CRITICAL DISAMBIGUATION EXAMPLES:
 2. "Client pitched for new software implementation services"
    → gq_request_type: "Marketing & Business Development", gq_subject: "Proposal Request", gq_query: "New Proposal"
 
-3. "Inquiry regarding CRM software purchase"
-   → gq_request_type: "Marketing & Business Development", gq_subject: "Proposal Request", gq_query: "New Proposal"
+3. "Please grant admin rights to Sahil so he can configure/enable Work IQ integration."
+   → gq_request_type: "IT Support", gq_subject: "CRM", gq_query: "User Rights"
 
 4. "Cannot log into CRM"
    → gq_request_type: "IT Support", gq_subject: "CRM", gq_query: "Login Issue"
@@ -853,21 +908,22 @@ intent, secondary_intent, task_title, project_name, customer_name, contact_name,
 Email Text:
 {text}"""
 
-    # 1. Process attachments
+    # 1. Validate Combined Image Payload & Thread Limits
     attachments = attachments or []
+    validate_image_payload_size(attachments)
+    validate_email_thread_limits(prompt, attachments)
+
     pdf_text_blocks = []
     image_contents = []
 
-    with open("pdf_debug.log", "a") as f:
-        f.write(f"\n--- New Request ---\nReceived {len(attachments)} attachments.\n")
+    safe_log_debug("pdf_debug.log", f"\n--- New Request ---\nReceived {len(attachments)} attachments.\n")
 
     for att in attachments:
         ct = (att.get("contentType") or "").lower()
         content_bytes = att.get("contentBytes", "")
         att_name = (att.get("name") or "").lower()
         
-        with open("pdf_debug.log", "a") as f:
-            f.write(f"Att: {att_name}, CT: {ct}, Size: {len(content_bytes)}\n")
+        safe_log_debug("pdf_debug.log", f"Att: {att_name}, CT: {ct}, Size: {len(content_bytes)}\n")
             
         if not content_bytes:
             continue
@@ -880,14 +936,17 @@ Email Text:
             docx_text = extract_text_from_docx_base64(content_bytes)
             if docx_text:
                 pdf_text_blocks.append(f"=== ATTACHMENT: {att.get('name', 'DOCX')} ===\n{docx_text}")
-        elif "image" in ct:
+        elif "image" in ct or any(att_name.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tiff')):
+            # Create a temporary optimized base64 string for LLM Vision (original stored attachment is preserved untouched)
+            vision_b64 = optimize_image_for_vision(content_bytes)
             image_contents.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:{ct};base64,{content_bytes}"}
+                "image_url": {"url": f"data:{ct or 'image/jpeg'};base64,{vision_b64}"}
             })
 
     if pdf_text_blocks:
         prompt += "\n\n" + "\n\n".join(pdf_text_blocks)
+
 
     # 0. Local PII Pseudonymization & Anonymization (Zero-leakage local pre-processor)
     from agent.pseudonymizer import mask_email_text, unmask_data
@@ -962,10 +1021,26 @@ Email Text:
             pass
         print("="*70 + "\n")
 
+        def _safe_invoke_llm(llm_instance, msgs):
+            try:
+                return llm_instance.invoke(msgs)
+            except Exception as e:
+                e_str = str(e).lower()
+                if "timeout" in e_str or "timed out" in e_str or "deadline exceeded" in e_str or isinstance(e, TimeoutError):
+                    raise AITimeoutException(
+                        "The mail is too large to process. Please try again with a different mail.",
+                        details={"error": str(e)}
+                    )
+                raise e
+
         try:
-            response = llm.invoke(messages)
+            response = _safe_invoke_llm(llm, messages)
+        except AITimeoutException:
+            raise
         except Exception as inv_err:
             err_str = str(inv_err).lower()
+            plain_llm = get_llm(temperature=0.0, is_vision=is_vision)
+
             if "rate_limit_exceeded" in err_str or "413" in err_str or "tpm" in err_str or "too large" in err_str:
                 print(f"[email_parser] TPM rate limit hit ({inv_err}), retrying with truncated prompt...")
                 trunc_prompt = masked_prompt[:3000] + "\n...[Content truncated for token limits]..."
@@ -973,24 +1048,59 @@ Email Text:
                 if image_contents:
                     trunc_user_content.extend(image_contents)
                 trunc_messages = [
-                    SystemMessage(content="You are an expert CRM AI assistant. Extract structured CRM data from the input email, synthesize a concise 2-3 sentence executive summary for task_description, and respond ONLY with a valid JSON object matching the requested schema. CRITICAL: Do NOT output any <think> tags, chain-of-thought, or reasoning blocks. Your response MUST start IMMEDIATELY with '{' on line 1."),
+                    SystemMessage(content=(
+                        "You are an expert CRM AI assistant. Extract structured CRM data from the input email, "
+                        "synthesize a concise 2-3 sentence executive summary for task_description, and respond ONLY "
+                        "with a valid JSON object matching the requested schema. "
+                        "CRITICAL INTENT RULE — choose EXACTLY one for the 'intent' field: "
+                        "'Internal Support' = internal IT access, admin rights, permissions, user configuration, "
+                        "technical troubleshooting (e.g. grant admin rights, configure Work IQ, reset password). "
+                        "'Service Lead' = new EXTERNAL client pitched, new business opportunity from a prospect. "
+                        "'General Task' = ordinary internal work without a specialized category. "
+                        "'Leave Request' = employee leave application. "
+                        "'HR Request' = salary, NOC, or other HR document requests. "
+                        "'Proposal' = existing client requesting a proposal. "
+                        "'Engagement Letter' = engagement letter request or sign-off. "
+                        "'Invoice' = billing related. "
+                        "'Estimation' = cost estimate or technical estimation request. "
+                        "Do NOT classify as 'Service Lead' merely because the email mentions integration, software, "
+                        "or business terminology if the primary request is internal access or IT configuration. "
+                        "CRITICAL: Do NOT output any <think> tags, chain-of-thought, or reasoning blocks. "
+                        "Your response MUST start IMMEDIATELY with '{' on line 1."
+                    )),
                     HumanMessage(content=trunc_user_content if image_contents else trunc_prompt)
                 ]
-                plain_llm = get_llm(temperature=0.0, is_vision=is_vision)
-                response = plain_llm.invoke(trunc_messages)
+                try:
+                    response = _safe_invoke_llm(plain_llm, trunc_messages)
+                except AITimeoutException:
+                    raise
+                except Exception as retry_err:
+                    raise AIProviderException(f"AI provider error: {retry_err}", details={"error": str(retry_err)})
+
             elif "json_validate_failed" in err_str or "400" in err_str:
                 print(f"[email_parser] JSON mode bind failed ({inv_err}), retrying with un-bound LLM...")
-                plain_llm = get_llm(temperature=0.0, is_vision=is_vision)
-                response = plain_llm.invoke(messages)
+                try:
+                    response = _safe_invoke_llm(plain_llm, messages)
+                except AITimeoutException:
+                    raise
+                except Exception as retry_err:
+                    raise AIProviderException(f"AI provider error: {retry_err}", details={"error": str(retry_err)})
             else:
-                raise inv_err
+                raise AIProviderException(f"AI provider error: {inv_err}", details={"error": str(inv_err)})
+
+
         
         # --- Token Tracking Metadata ---
         meta_dict = {}
+        cost = 0.0
+        in_tok = 0
+        out_tok = 0
+        tot_tok = 0
+        has_att = len(attachments) > 0 if attachments else False
+        ext = None
+        model_name_used = os.getenv("VISION_MODEL") if is_vision else (os.getenv("LLM_MODEL") or os.getenv("PRIMARY_MODEL") or "qwen/qwen3.6-27b")
         try:
-            in_tok = 0
-            out_tok = 0
-            tot_tok = 0
+
             
             # A) Try usage_metadata (dict or object)
             if hasattr(response, 'usage_metadata') and response.usage_metadata:
@@ -1078,13 +1188,13 @@ Email Text:
             clean_summary_text = re.sub(r'(?i)(?:from|to|sent|date|subject|cc|bcc):\s*[^\n]+', '', text)
             clean_summary_text = re.sub(r'\s+', ' ', clean_summary_text).strip()
             parsed = {
-                "intent": "Service Lead" if "prospective" in text.lower() or "client" in text.lower() else "General Task",
-                "task_title": "Email Inquiry Task",
+                "intent": "General Task",
+                "task_title": "Email Task",
                 "project_name": None,
                 "customer_name": None,
                 "contact_name": None,
                 "contact_phone": None,
-                "task_description": clean_summary_text[:300] if clean_summary_text else "Client inquiry requiring review.",
+                "task_description": clean_summary_text[:300] if clean_summary_text else "Email inquiry requiring review.",
                 "confidence_score": 60,
                 "confidence_level": "medium"
             }
@@ -1172,11 +1282,33 @@ Email Text:
             if any(w in curr_desc.lower() for w in ["investigate", "fix the missing", "lacks proposal", "action required"]):
                 parsed["task_description"] = "Sender confirms that the proposal issue has been rectified and resolved. Informational update only; no further action required."
 
+        raw_llm_intent = parsed.get("intent")
+        raw_gq_req_type = parsed.get("gq_request_type")
+        parsed_intent = raw_llm_intent
+
+        print(f"[TASK_CLASSIFICATION] raw_llm_intent={raw_llm_intent} | gq_request_type={raw_gq_req_type}")
+
         # 0c. Backend DB Verification — Cases 1 to 5
         try:
             parsed = enrich_email_with_db_cases(parsed, employee_id=employee_id)
         except Exception as e_db:
             print(f"[email_parser] enrich_email_with_db_cases error: {e_db}")
+
+        # 0d. Post-enrichment semantic intent guard.
+        # If the LLM returned a strong, explicit non-sales intent, the enrichment layer
+        # must NOT override it to 'Service Lead'. This is not a keyword rule — it is a
+        # semantic intent-protection rule that keeps the AI's own classification authoritative.
+        NON_SALES_INTENTS = {"internal support", "general task", "leave request", "hr request", "invoice"}
+        pre_enrich_intent_lower = str(raw_llm_intent or "").strip().lower()
+        post_enrich_intent = parsed.get("intent", "")
+        if pre_enrich_intent_lower in NON_SALES_INTENTS and str(post_enrich_intent).strip().lower() == "service lead":
+            print(
+                f"[TASK_CLASSIFICATION] POST-ENRICH GUARD: enrichment tried to override "
+                f"'{raw_llm_intent}' -> 'Service Lead'. Restoring original semantic intent."
+            )
+            parsed["intent"] = raw_llm_intent
+
+        enriched_intent = parsed.get("intent")
 
         # Parse confidence score & level
         try:
@@ -1274,6 +1406,19 @@ Email Text:
             if meta_dict:
                 parsed["_meta"] = meta_dict
 
+        normalized_request_type = parsed.get("general_query_mapping", {}).get("req_type_name")
+        final_task_type = parsed.get("intent")
+
+        print(
+            f"\n[TASK_CLASSIFICATION]\n"
+            f"  raw_llm_intent={raw_llm_intent}\n"
+            f"  parsed_intent={parsed_intent}\n"
+            f"  gq_request_type={raw_gq_req_type}\n"
+            f"  normalized_request_type={normalized_request_type}\n"
+            f"  enriched_intent={enriched_intent}\n"
+            f"  final_task_type={final_task_type}\n"
+        )
+
         return parsed
     except Exception as e:
         print(f"Extraction error: {e}")
@@ -1346,11 +1491,12 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
         desc_raw = str(parsed.get("task_description") or "").lower()
         project_hint = str(parsed.get("project_name") or "").strip()
 
-        # Exclude internal firm network names from external client customer matching
+        # Exclude internal firm network names and internal tools from external client customer matching
         INTERNAL_FIRM_KEYWORDS = [
             "grant thornton", "gt bahrain", "gt oman", "gt uae", "gt kuwait", "gt qatar", 
             "gt saudi", "grant thornton oman", "grant thornton bahrain", "grant thornton uae",
-            "grant thornton kuwait", "grant thornton qatar", "grant thornton saudi"
+            "grant thornton kuwait", "grant thornton qatar", "grant thornton saudi",
+            "gtcrm", "gt crm", "proposal hub", "work iq", "microsoft", "microsoft 365", "copilot"
         ]
         if cust_name and any(kw in cust_name.lower() for kw in INTERNAL_FIRM_KEYWORDS):
             print(f"[enrich_db_cases] Excluding internal firm name '{cust_name}' from external customer database matching.")
@@ -1438,13 +1584,12 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
 
             # ── Case 4: Proposal / Engagement Letter ───────────────────────────
             is_proposal_request = (
-                "proposal" in intent_raw
-                or "engagement" in intent_raw
-                or "engagement letter" in desc_raw
-                or "proposal" in desc_raw
+                intent_raw in ["proposal", "engagement letter"]
+                or (intent_raw == "service lead" and ("proposal" in desc_raw or "engagement" in desc_raw))
             )
             if is_proposal_request:
-                parsed["intent"] = "Service Lead"
+                if parsed.get("intent") not in ["Proposal", "Engagement Letter", "Service Lead"]:
+                    parsed["intent"] = "Proposal"
                 parsed["db_case"] = 4
                 print(f"[enrich_db_cases] Case 4: Proposal/Engagement Letter intent detected")
                 if customer_id:
@@ -1461,7 +1606,7 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
                         print(f"[enrich_db_cases] Case 4: Latest proposal date={p_row[1]}")
 
             # ── Case 5: Invoice Intent ─────────────────────────────────────────
-            elif "invoice" in intent_raw or "billing" in desc_raw:
+            elif intent_raw == "invoice" or (intent_raw not in ["general task", "internal support", "it support", "leave request", "hr request"] and ("invoice" in intent_raw or "billing" in desc_raw)):
                 parsed["intent"] = "Invoice"
                 parsed["db_case"] = 5
                 print(f"[enrich_db_cases] Case 5: Invoice intent detected")
@@ -1482,7 +1627,7 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
                         print(f"[enrich_db_cases] Case 5: Latest invoice no={inv_row[1]}, status={inv_row[3]}")
 
             # ── Cases 2, 3 & Re-Engagement: Existing Customer Service Line Check ─
-            elif customer_id:
+            elif customer_id and intent_raw in ["service lead", "proposal", "engagement letter", "estimation"]:
                 sl_hint = (parsed.get("service_line_hint") or "").strip().lower()
 
                 # Fetch all active projects for this customer
@@ -1508,7 +1653,8 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
                         hinted_sl_id = sl_row[0]
                         if hinted_sl_id not in existing_sl_ids:
                             # Case 2: New service line for existing customer
-                            parsed["intent"] = "Service Lead"
+                            if parsed.get("intent") in ["Service Lead", "Proposal", "Engagement Letter", "Estimation"]:
+                                parsed["intent"] = "Service Lead"
                             parsed["new_service_line"] = True
                             parsed["db_case"] = 2
                             print(f"[enrich_db_cases] Case 2: New service line detected sl_id={hinted_sl_id}")
@@ -1553,7 +1699,8 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
                                 print(f"[enrich_db_cases] Case 3: Current FY Running Project linked id={matched_proj[0]}")
                             else:
                                 # RE-ENGAGEMENT: Existing service line, but NO project running in CURRENT FY
-                                parsed["intent"] = "Service Lead"
+                                if parsed.get("intent") in ["Service Lead", "Proposal", "Engagement Letter", "Estimation"]:
+                                    parsed["intent"] = "Service Lead"
                                 parsed["is_reengagement"] = True
                                 parsed["db_case"] = 2
                                 parsed["reengagement_notice"] = "Re-Engagement: Existing customer with past experience in this service line, but no running project in Current FY."
@@ -1580,6 +1727,9 @@ def enrich_email_with_db_cases(parsed: dict, employee_id: int = 0) -> dict:
                         parsed["project_members"] = matched_proj[3]
                     parsed["db_case"] = 1
                     print(f"[enrich_db_cases] Case 1: Registered customer, no SL hint")
+            elif customer_id:
+                # Registered customer found, but intent is not a sales lead/proposal (e.g. Internal Support, Leave, HR, Invoice, General Task)
+                parsed["db_case"] = 1
 
     except Exception as dbe:
         parsed["customer_lookup_status"] = "LOOKUP_FAILED"
@@ -1693,41 +1843,17 @@ def build_general_query_mapping(parsed: dict) -> dict:
     raw_sub_name = parsed.get("gq_subject")
     raw_query_name = parsed.get("gq_query")
 
-    # 2b. Semantic Intent Disambiguation Fallback if raw hints are missing or invalid
-    req_clean_test = str(raw_req_name or "").strip().lower()
-    valid_req_names = ["marketing & business development", "it support", "crm issues", "finance", "client support", "hr"]
-    if not raw_req_name or req_clean_test in ["none", "null", "undefined", ""] or req_clean_test not in valid_req_names:
-        combined_text = (
-            f"{parsed.get('intent') or ''} {parsed.get('task_title') or ''} "
-            f"{parsed.get('task_description') or ''} {parsed.get('service_line_hint') or ''} "
-            f"{raw_req_name or ''} {raw_sub_name or ''} {raw_query_name or ''}"
-        ).lower()
-        
-        sales_signals = [
-            "prospective", "prospect", "new client", "discovery call", "proposal",
-            "quotation", "pitched", "budget", "implementation requirement", "new lead",
-            "service lead", "estimation", "business opportunity", "seeking services"
-        ]
-        login_signals = ["login", "access denied", "password", "can't login", "cannot login", "block user"]
-        email_signals = ["bounce back", "email delivery", "550", "bouncing", "email failure", "emails bouncing"]
-        crm_export_signals = ["export", "cannot export", "not able to export", "excel error", "customer master"]
-        
-        if any(sig in combined_text for sig in sales_signals) and not any(sig in combined_text for sig in login_signals + email_signals + crm_export_signals):
-            raw_req_name = "Marketing & Business Development"
-            raw_sub_name = "Proposal Request"
-            raw_query_name = "New Proposal"
-        elif any(sig in combined_text for sig in login_signals):
-            raw_req_name = "IT Support"
-            raw_sub_name = "CRM"
-            raw_query_name = "Login Issue"
-        elif any(sig in combined_text for sig in email_signals):
-            raw_req_name = "IT Support"
-            raw_sub_name = "Email related"
-            raw_query_name = "Bounce back email issues"
-        elif any(sig in combined_text for sig in crm_export_signals):
-            raw_req_name = "CRM Issues"
-            raw_sub_name = "Customer Master"
-            raw_query_name = "Not able to export to excel"
+    # 2b. Semantic Normalization Layer (REQ_SYNONYMS)
+    # The AI first classifies the email based on PRIMARY INTENT and SEMANTIC UNDERSTANDING.
+    # REQ_SYNONYMS acts only as a normalization/compatibility layer to map to CRM master hierarchy.
+    if raw_req_name and str(raw_req_name).strip().lower() not in ["none", "null", "undefined", ""]:
+        req_clean = str(raw_req_name).strip().lower()
+        if req_clean in REQ_SYNONYMS:
+            raw_req_name = REQ_SYNONYMS[req_clean]
+    elif parsed.get("intent"):
+        intent_clean = str(parsed.get("intent")).strip().lower()
+        if intent_clean in REQ_SYNONYMS:
+            raw_req_name = REQ_SYNONYMS[intent_clean]
 
     def _clean_conf(val: Any, default: float = 0.90) -> float:
         if val is None:
