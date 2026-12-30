@@ -19,7 +19,7 @@ from langchain_groq import ChatGroq
 
 from .entity_resolver import resolve_entities
 from .execution_validator import validate_execution
-from .synthesizer import synthesize_response
+from .synthesizer import synthesize_response, extract_llm_token_usage, merge_token_usage
 from .diagnostics import DiagnosticsTracker
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ def build_llm(temperature: float = 0.0):
 class EnterprisePlanner:
     def __init__(self, llm_client=None):
         self.llm = llm_client or build_llm()
-        self.structured_llm = self.llm.with_structured_output(BusinessExecutionPlan)
+        self.structured_llm = self.llm.with_structured_output(BusinessExecutionPlan, include_raw=True)
 
     async def execute_turn(self, context: RequestContext) -> Dict[str, Any]:
         """
@@ -101,6 +101,7 @@ class EnterprisePlanner:
         is_internal = context.request_metadata.get("is_internal", False)
         
         execution_plan = None
+        turn_usages = []
         
         if previous_plan:
             logger.info(f"[Req: {tracker.request_id}] Found previous execution plan in context.")
@@ -108,7 +109,8 @@ class EnterprisePlanner:
             is_new = False
             if not is_internal:
                 # If free-text, run Intent Gate
-                is_new = await self._is_new_request(context.question, previous_plan)
+                is_new, gate_usage = await self._is_new_request(context.question, previous_plan)
+                turn_usages.append(gate_usage)
                 
             if not is_new:
                 logger.info(f"[Req: {tracker.request_id}] Resuming previous execution plan deterministically.")
@@ -135,7 +137,8 @@ class EnterprisePlanner:
             # Generate Business Execution Plan from scratch
             try:
                 with tracker.track_time("planner_ms"):
-                    plan_obj = await self._generate_execution_plan(context.question)
+                    plan_obj, plan_usage = await self._generate_execution_plan(context.question)
+                turn_usages.append(plan_usage)
                 execution_plan = plan_obj.model_dump() 
                 tracker.record_planner_output(execution_plan)
             except Exception as e:
@@ -163,7 +166,13 @@ class EnterprisePlanner:
         if clarifications:
             logger.info(f"[Req: {tracker.request_id}] Entity Resolver yielded clarifications. Halting execution.")
             tracker.dump_trace()
-            return {"type": "done", "content": "\n\n".join(clarifications), "is_clarification": True, "execution_plan": execution_plan}
+            return {
+                "type": "done",
+                "content": "\n\n".join(clarifications),
+                "is_clarification": True,
+                "execution_plan": execution_plan,
+                "token_usage": merge_token_usage(*turn_usages),
+            }
             
         execution_plan["resolved_entities"] = resolved_entities
         
@@ -176,7 +185,13 @@ class EnterprisePlanner:
             tracker.dump_trace()
             clean_errs = [err for err in validation_errors if err]
             err_content = clean_errs[0] if clean_errs else "I need a bit more detail to answer your request accurately. Could you please specify which customer, project, or revenue report you would like to view?"
-            return {"type": "done", "content": err_content, "is_clarification": True, "execution_plan": execution_plan}
+            return {
+                "type": "done",
+                "content": err_content,
+                "is_clarification": True,
+                "execution_plan": execution_plan,
+                "token_usage": merge_token_usage(*turn_usages),
+            }
             
         # 4. Tool Registry Resolution & Execution
         import sys
@@ -198,12 +213,14 @@ class EnterprisePlanner:
         with tracker.track_time("synthesizer_ms"):
             final_response = await synthesize_response(context.question, tool_results, self.llm)
             
+        turn_usages.append(final_response.get("token_usage"))
+        final_response["token_usage"] = merge_token_usage(*turn_usages)
         tracker.record_synthesis(final_response)
         tracker.dump_trace()
         
         return final_response
 
-    async def _generate_execution_plan(self, query: str) -> BusinessExecutionPlan:
+    async def _generate_execution_plan(self, query: str):
         """
         Dynamically calls the LLM with the Business Capabilities Catalog to generate a structured execution plan.
         The Planner NEVER sees APIs, SQL, or wrappers.
@@ -231,11 +248,15 @@ class EnterprisePlanner:
         ])
         
         chain = prompt | self.structured_llm
-        plan = await chain.ainvoke({"capabilities": capability_schemas, "query": query})
-        
-        return plan
+        raw_result = await chain.ainvoke({"capabilities": capability_schemas, "query": query})
+        if isinstance(raw_result, dict) and "parsed" in raw_result:
+            plan = raw_result["parsed"]
+            if plan is None and raw_result.get("parsing_error"):
+                raise raw_result["parsing_error"]
+            return plan, extract_llm_token_usage(raw_result.get("raw"))
+        return raw_result, {}
 
-    async def _is_new_request(self, query: str, previous_plan: Dict[str, Any]) -> bool:
+    async def _is_new_request(self, query: str, previous_plan: Dict[str, Any]):
         """
         Fast Intent Gate. Determines if the user's free-text input is an answer to a clarification
         or an entirely new business request.
@@ -254,7 +275,7 @@ class EnterprisePlanner:
         
         try:
             res = await self.llm.ainvoke([SystemMessage(content=sys_msg), HumanMessage(content=query)])
-            return "NEW_REQUEST" in res.content.upper()
+            return "NEW_REQUEST" in res.content.upper(), extract_llm_token_usage(res)
         except Exception as e:
             logger.error(f"Intent Gate failed: {e}. Defaulting to ANSWER.")
-            return False
+            return False, {}
