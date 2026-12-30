@@ -36,11 +36,14 @@ def _parse_date(d_str: Optional[str]) -> Optional[datetime]:
 @router.get("/ai-email-usage")
 async def get_ai_email_usage_report(
     credentials: HTTPAuthorizationCredentials = Depends(security),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     employee_id: Optional[int] = Query(None),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
+    pageSize: Optional[int] = Query(None, ge=1, le=500),
     limit: int = Query(50, ge=1, le=500),
 ):
     """
@@ -49,6 +52,9 @@ async def get_ai_email_usage_report(
     """
     user_context = _decode_jwt(credentials)
     caller_emp_id = user_context.get("employee_id") or user_context.get("user_id")
+    effective_from = start_date or date_from
+    effective_to = end_date or date_to
+    effective_limit = pageSize or limit
 
     try:
         engine = get_db_engine()
@@ -57,15 +63,15 @@ async def get_ai_email_usage_report(
             conditions = ["1=1"]
             params: Dict[str, Any] = {}
 
-            parsed_from = _parse_date(date_from)
+            parsed_from = _parse_date(effective_from)
             if parsed_from:
                 conditions.append("p.created_at >= :df")
                 params["df"] = parsed_from
 
-            parsed_to = _parse_date(date_to)
+            parsed_to = _parse_date(effective_to)
             if parsed_to:
                 # Add end-of-day time if date only
-                if len(date_to.strip()) <= 10:
+                if len(effective_to.strip()) <= 10:
                     parsed_to = parsed_to.replace(hour=23, minute=59, second=59)
                 conditions.append("p.created_at <= :dt")
                 params["dt"] = parsed_to
@@ -177,7 +183,7 @@ async def get_ai_email_usage_report(
                 leaderboard.append(lb_item)
 
             # 5. Paginated Telemetry Logs
-            offset = (page - 1) * limit
+            offset = (page - 1) * effective_limit
             logs_count_sql = f"SELECT COUNT(*) FROM ai_email_parsing p LEFT JOIN employees e ON p.employee_id = e.id WHERE {where_clause}"
             total_logs_count = conn.execute(sql_text(logs_count_sql), params).scalar() or 0
 
@@ -206,7 +212,7 @@ async def get_ai_email_usage_report(
                 ORDER BY p.id DESC
                 LIMIT :limit OFFSET :offset
             """
-            params_logs = {**params, "limit": limit, "offset": offset}
+            params_logs = {**params, "limit": effective_limit, "offset": offset}
             log_rows = conn.execute(sql_text(logs_sql), params_logs).mappings().all()
             logs = []
             for r in log_rows:
@@ -224,8 +230,9 @@ async def get_ai_email_usage_report(
                 "pagination": {
                     "total": total_logs_count,
                     "page": page,
-                    "limit": limit,
-                    "total_pages": (total_logs_count + limit - 1) // limit if limit > 0 else 1
+                    "pageSize": effective_limit,
+                    "limit": effective_limit,
+                    "total_pages": (total_logs_count + effective_limit - 1) // effective_limit if effective_limit > 0 else 1
                 },
                 "logs": logs
             }
@@ -237,11 +244,14 @@ async def get_ai_email_usage_report(
 @router.get("/ai-chatbot-usage")
 async def get_ai_chatbot_usage_report(
     credentials: HTTPAuthorizationCredentials = Depends(security),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     employee_id: Optional[int] = Query(None),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
+    pageSize: Optional[int] = Query(None, ge=1, le=500),
     limit: int = Query(50, ge=1, le=500),
 ):
     """
@@ -250,6 +260,9 @@ async def get_ai_chatbot_usage_report(
     """
     user_context = _decode_jwt(credentials)
     caller_emp_id = user_context.get("employee_id") or user_context.get("user_id")
+    effective_from = start_date or date_from
+    effective_to = end_date or date_to
+    effective_limit = pageSize or limit
 
     try:
         engine = get_db_engine()
@@ -257,14 +270,14 @@ async def get_ai_chatbot_usage_report(
             conditions = ["1=1"]
             params: Dict[str, Any] = {}
 
-            parsed_from = _parse_date(date_from)
+            parsed_from = _parse_date(effective_from)
             if parsed_from:
                 conditions.append("c.created_at >= :df")
                 params["df"] = parsed_from
 
-            parsed_to = _parse_date(date_to)
+            parsed_to = _parse_date(effective_to)
             if parsed_to:
-                if len(date_to.strip()) <= 10:
+                if len(effective_to.strip()) <= 10:
                     parsed_to = parsed_to.replace(hour=23, minute=59, second=59)
                 conditions.append("c.created_at <= :dt")
                 params["dt"] = parsed_to
@@ -422,7 +435,7 @@ async def get_ai_chatbot_usage_report(
                 leaderboard.append(lb_item)
 
             # 6. Paginated Telemetry Logs
-            offset = (page - 1) * limit
+            offset = (page - 1) * effective_limit
             logs_count_sql = f"SELECT COUNT(*) FROM ai_chatbot_usage c LEFT JOIN employees e ON c.employee_id = e.id WHERE {where_clause}"
             total_logs_count = conn.execute(sql_text(logs_count_sql), params).scalar() or 0
 
@@ -449,7 +462,7 @@ async def get_ai_chatbot_usage_report(
                 ORDER BY c.id DESC
                 LIMIT :limit OFFSET :offset
             """
-            params_logs = {**params, "limit": limit, "offset": offset}
+            params_logs = {**params, "limit": effective_limit, "offset": offset}
             log_rows = conn.execute(sql_text(logs_sql), params_logs).mappings().all()
             logs = []
             for r in log_rows:
@@ -468,8 +481,9 @@ async def get_ai_chatbot_usage_report(
                 "pagination": {
                     "total": total_logs_count,
                     "page": page,
-                    "limit": limit,
-                    "total_pages": (total_logs_count + limit - 1) // limit if limit > 0 else 1
+                    "pageSize": effective_limit,
+                    "limit": effective_limit,
+                    "total_pages": (total_logs_count + effective_limit - 1) // effective_limit if effective_limit > 0 else 1
                 },
                 "logs": logs
             }
